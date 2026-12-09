@@ -6,8 +6,13 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from mlx_lm.kernels.gated_delta import gated_delta_kernel
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
 from mlx_lm.models.qwen3_5.config import TextModelArgs
+from mlx_lm.models.qwen3_5.kernels import (
+    fused_conv1d_silu_qknorm_split,
+    fused_rmsnorm_silu_gate_split,
+)
 from mlx_lm.models.qwen3_next.layers import Qwen3NextAttention as Attention
 from mlx_lm.models.qwen3_next.layers import Qwen3NextMLP as MLP
 from mlx_lm.models.qwen3_next.layers import Qwen3NextRMSNormGated as RMSNormGated
@@ -81,58 +86,101 @@ class GatedDeltaNet(nn.Module):
         b = self.in_proj_b(inputs)
         a = self.in_proj_a(inputs)
 
-        if cache is not None and cache[0] is not None:
-            conv_state = cache[0]
-        else:
-            conv_state = mx.zeros(
-                (B, self.conv_kernel_size - 1, self.conv_dim),
-                dtype=inputs.dtype,
-            )
-
-        if mask is not None:
-            qkv = mx.where(mask[..., None], qkv, 0)
-        conv_input = mx.concatenate([conv_state, qkv], axis=1)
-        if cache is not None:
-            n_keep = self.conv_kernel_size - 1
-            if cache.lengths is not None:
-                ends = mx.clip(cache.lengths, 0, S)
-                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-                cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
-            else:
-                cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
-        conv_out = nn.silu(self.conv1d(conv_input))
-
-        q, k, v = [
-            t.reshape(B, S, h, d)
-            for t, h, d in zip(
-                mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
-                [self.num_k_heads, self.num_k_heads, self.num_v_heads],
-                [self.head_k_dim, self.head_k_dim, self.head_v_dim],
-            )
-        ]
-
-        state = cache[1] if cache else None
-        q, k = normalize_qk(q, k, inv_scale=self.head_k_dim**-0.5, eps=1e-6)
-
-        out, state = gated_delta_update(
-            q,
-            k,
-            v,
-            a,
-            b,
-            self.A_log,
-            self.dt_bias,
-            state,
-            mask,
-            use_kernel=not self.training,
+        has_lengths = cache is not None and cache.lengths is not None
+        use_fused = (
+            not self.training
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+            and not has_lengths
+            and self.head_k_dim % 32 == 0
+            and self.head_v_dim % 32 == 0
         )
 
-        if cache is not None:
-            cache[1] = state
-            cache.advance(S)
+        if use_fused:
+            conv_state = cache[0] if cache is not None else None
+            q, k, v, g, beta, new_conv_state = fused_conv1d_silu_qknorm_split(
+                qkv,
+                b,
+                a,
+                conv_state,
+                self.conv1d.weight,
+                self.A_log,
+                self.dt_bias,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                mask=mask,
+                eps=1e-6,
+            )
+            state = cache[1] if cache is not None else None
+            if state is None:
+                state = mx.zeros(
+                    (B, self.num_v_heads, self.head_v_dim, self.head_k_dim),
+                    dtype=mx.float32,
+                )
+            out, state = gated_delta_kernel(q, k, v, g, beta, state, mask)
+            if cache is not None:
+                cache[0] = new_conv_state
+                cache[1] = state
+                cache.advance(S)
+            out = fused_rmsnorm_silu_gate_split(
+                out, z, self.norm.weight, eps=self.norm.eps
+            )
+            out = self.out_proj(out)
+        else:
+            if cache is not None and cache[0] is not None:
+                conv_state = cache[0]
+            else:
+                conv_state = mx.zeros(
+                    (B, self.conv_kernel_size - 1, self.conv_dim),
+                    dtype=inputs.dtype,
+                )
 
-        out = self.norm(out, z)
-        out = self.out_proj(out.reshape(B, S, -1))
+            if mask is not None:
+                qkv = mx.where(mask[..., None], qkv, 0)
+            conv_input = mx.concatenate([conv_state, qkv], axis=1)
+            if cache is not None:
+                n_keep = self.conv_kernel_size - 1
+                if cache.lengths is not None:
+                    ends = mx.clip(cache.lengths, 0, S)
+                    positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+                    cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
+                else:
+                    cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+            conv_out = nn.silu(self.conv1d(conv_input))
+
+            q, k, v = [
+                t.reshape(B, S, h, d)
+                for t, h, d in zip(
+                    mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
+                    [self.num_k_heads, self.num_k_heads, self.num_v_heads],
+                    [self.head_k_dim, self.head_k_dim, self.head_v_dim],
+                )
+            ]
+
+            state = cache[1] if cache else None
+            q, k = normalize_qk(q, k, inv_scale=self.head_k_dim**-0.5, eps=1e-6)
+
+            out, state = gated_delta_update(
+                q,
+                k,
+                v,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                state,
+                mask,
+                use_kernel=not self.training,
+            )
+
+            if cache is not None:
+                cache[1] = state
+                cache.advance(S)
+
+            out = self.norm(out, z)
+            out = self.out_proj(out.reshape(B, S, -1))
 
         if self.sharding_group is not None:
             out = mx.distributed.all_sum(out, group=self.sharding_group)
