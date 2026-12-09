@@ -67,6 +67,45 @@ class TestDeepseekV41(unittest.TestCase):
             mx.allclose(mx.concatenate(steps, axis=1), full, rtol=1e-4, atol=1e-4)
         )
 
+    def test_sinkhorn_matches_reference(self):
+        from mlx_lm.models.deepseek_v41.kernels import sinkhorn
+
+        def ref_sinkhorn(comb, iters, eps):
+            m = comb.astype(mx.float32)
+            m = m / (mx.sum(m, axis=-2, keepdims=True) + eps)
+            for _ in range(iters - 1):
+                m = m / (mx.sum(m, axis=-1, keepdims=True) + eps)
+                m = m / (mx.sum(m, axis=-2, keepdims=True) + eps)
+            return m
+
+        eps = mx.array([1e-6], dtype=mx.float32)
+        mx.random.seed(7)
+        for hc in (4, 8, 16, 32, 6):
+            for dt in (mx.float32, mx.float16, mx.bfloat16):
+                raw = mx.random.normal((2, 9, hc, hc))
+                x = (mx.softmax(raw, axis=-1) + 1e-6).astype(dt)
+                out = sinkhorn(x, iters=20, eps=eps)
+                ref = ref_sinkhorn(x, iters=20, eps=eps)
+                mx.eval(out, ref)
+                self.assertEqual(out.dtype, mx.float32)
+                self.assertTrue(mx.allclose(out, ref, atol=1e-5, rtol=1e-5))
+
+        base = mx.softmax(mx.random.normal((3, 8, 4, 4)), axis=-1) + 1e-6
+        strided = mx.transpose(base, (1, 0, 2, 3))
+        self.assertTrue(
+            mx.allclose(
+                sinkhorn(strided, iters=20, eps=eps),
+                ref_sinkhorn(strided, iters=20, eps=eps),
+                atol=1e-5,
+            )
+        )
+        zeros = mx.zeros((1, 2, 4, 4), dtype=mx.float32)
+        out_z = sinkhorn(zeros, iters=10, eps=eps)
+        mx.eval(out_z)
+        self.assertFalse(mx.any(mx.isnan(out_z)).item())
+        empty = mx.zeros((1, 0, 4, 4), dtype=mx.float32)
+        self.assertEqual(sinkhorn(empty, iters=5, eps=eps).shape, (1, 0, 4, 4))
+
 
 if __name__ == "__main__":
     unittest.main()
