@@ -169,6 +169,33 @@ class TestGatedDelta(unittest.TestCase):
         self.assertTrue(mx.array_equal(y_p, y_u))
         self.assertTrue(mx.array_equal(s_p, s_u))
 
+    def test_vector_gated_and_masked_kda_bitwise(self):
+        if mx.default_device() != mx.gpu:
+            raise unittest.SkipTest("gated delta kernels are GPU only")
+
+        cases = [
+            (1, 1, 4, 16, 128, 128, mx.bfloat16, False),
+            (1, 37, 4, 8, 64, 128, mx.bfloat16, True),
+            (1, 16, 2, 16, 256, 64, mx.float16, False),
+            (2, 19, 4, 8, 128, 100, mx.bfloat16, True),
+        ]
+        for B, T, Hk, Hv, Dk, Dv, dtype, use_mask in cases:
+            with self.subTest(B=B, T=T, Dk=Dk, Dv=Dv, dtype=dtype, mask=use_mask):
+                q, k, v, _, _, state = self._inputs(B, T, Hk, Hv, Dk, Dv, dtype)
+                g = mx.exp(-mx.random.uniform(shape=(B, T, Hv, Dk)) * 0.2).astype(
+                    mx.float32
+                )
+                beta = mx.random.uniform(shape=(B, T, Hv)).astype(mx.float32)
+                mask = (mx.arange(T)[None] < (T - 3)) if use_mask else None
+                if mask is not None and B > 1:
+                    mask = mx.broadcast_to(mask, (B, T))
+                mx.eval(g, beta)
+                y_p, s_p = gated_delta_kernel(q, k, v, g, beta, state, mask)
+                y_u, s_u = gated_delta_kernel_unpacked(q, k, v, g, beta, state, mask)
+                mx.eval(y_p, s_p, y_u, s_u)
+                self.assertTrue(mx.array_equal(y_p, y_u))
+                self.assertTrue(mx.array_equal(s_p, s_u))
+
 
 if __name__ == "__main__":
     unittest.main()
